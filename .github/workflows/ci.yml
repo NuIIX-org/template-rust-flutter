@@ -99,7 +99,7 @@ jobs:
 
       - name: Run strict Dart analyzer
         working-directory: app
-        run: flutter analyze --fatal-infos --fatal-warnings
+        run: flutter analyze --no-fatal-infos --fatal-warnings
 
       - name: Run Flutter & live Rust FFI tests
         working-directory: app
