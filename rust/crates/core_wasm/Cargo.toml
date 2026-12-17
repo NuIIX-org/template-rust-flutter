@@ -1,0 +1,19 @@
+[package]
+name = "project_core_wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WebAssembly (wasm-bindgen) bridge exposing project_core to Flutter Web."
+
+[lib]
+name = "project_core_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+project_core = { path = "../core_domain" }
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

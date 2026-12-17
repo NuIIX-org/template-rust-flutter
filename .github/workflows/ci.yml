@@ -1,0 +1,305 @@
+name: Cross-Platform Rust & Flutter CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-quality-gate:
+    name: "Rust Core Quality Gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Clippy lint check
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Verify WASM target compilation
+        working-directory: rust
+        run: cargo check --target wasm32-unknown-unknown -p project_core_wasm
+
+      - name: Gitleaks secret scan
+        run: |
+          GITLEAKS_VERSION="8.24.2"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --redact --verbose .
+
+  flutter-quality-gate:
+    name: "Flutter UI & FFI Quality Gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build native Rust FFI for live Dart FFI tests
+        working-directory: rust
+        run: cargo build --release -p project_core_ffi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Verify Dart formatting
+        working-directory: app
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Run strict Dart analyzer
+        working-directory: app
+        run: flutter analyze --fatal-infos --fatal-warnings
+
+      - name: Run Flutter & live Rust FFI tests
+        working-directory: app
+        env:
+          RUST_CORE_LIB_PATH: ../rust/target/release/libproject_core_ffi.so
+        run: flutter test --reporter expanded
+
+  build-web:
+    name: "Build Web (WASM + Flutter Web)"
+    needs: [rust-quality-gate, flutter-quality-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build Rust WASM bundle
+        run: bash ./scripts/build_rust.sh web
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Build Flutter Web release
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build web --release
+          test -f build/web/wasm/project_core_wasm_bg.wasm
+
+  build-android:
+    name: "Build Mobile (Android ARM64 + NDK)"
+    needs: [rust-quality-gate, flutter-quality-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Resolve Android NDK path
+        run: |
+          NDK_DIR="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${NDK_DIR}" ]; then
+            yes | "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Build Rust Android JNI libraries
+        run: bash ./scripts/build_rust.sh android
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Build Android APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+
+  build-desktop-linux:
+    name: "Build Desktop (Linux x64)"
+    needs: [rust-quality-gate, flutter-quality-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux desktop GTK deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build Rust Linux library
+        run: bash ./scripts/build_rust.sh linux
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Build Linux desktop bundle
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build linux --release
+          test -f build/linux/x64/release/bundle/lib/libproject_core_ffi.so
+
+  build-desktop-windows:
+    name: "Build Desktop (Windows x64)"
+    needs: [rust-quality-gate, flutter-quality-gate]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build Rust Windows DLL
+        shell: pwsh
+        run: .\scripts\build_rust.ps1 -Target windows
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Build Windows desktop bundle
+        working-directory: app
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter build windows --release
+          if (-not (Test-Path "build/windows/x64/runner/Release/project_core_ffi.dll")) {
+            throw "Bundled project_core_ffi.dll missing from Windows release bundle."
+          }
+
+  build-apple:
+    name: "Build Apple (macOS + iOS XCFramework)"
+    needs: [rust-quality-gate, flutter-quality-gate]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Build macOS desktop & iOS XCFramework + Flutter archives
+        run: |
+          bash ./scripts/build_rust.sh macos
+          bash ./scripts/build_rust.sh ios
+          cd app
+          flutter pub get
+          flutter build macos --release
+          flutter build ios --release --no-codesign

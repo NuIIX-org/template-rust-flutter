@@ -1,0 +1,15 @@
+name: Auto Close Completed Milestones
+
+on:
+  issues:
+    types: [closed]
+  pull_request:
+    types: [closed]
+
+permissions:
+  issues: write
+
+jobs:
+  close-milestones:
+    if: github.event.pull_request == null || github.event.pull_request.merged == true
+    uses: NuIIX-org/.github/.github/workflows/milestone_closer.yml@main

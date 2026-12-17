@@ -1,0 +1,166 @@
+name: Bootstrap Repository Standards
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-sync labels and milestones"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  check-bootstrap:
+    name: "Check Bootstrap State"
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check if starter milestones exist
+        id: check
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const force = '${{ github.event.inputs.force }}' === 'true';
+            if (force) {
+              core.setOutput('should_run', 'true');
+              return;
+            }
+            const { owner, repo } = context.repo;
+            const milestones = await github.rest.issues.listMilestones({
+              owner,
+              repo,
+              state: 'all',
+              per_page: 100,
+            });
+            const initialized = milestones.data.some((m) => m.title.startsWith('v0.1.0'));
+            core.setOutput('should_run', initialized ? 'false' : 'true');
+
+  sync-labels:
+    needs: check-bootstrap
+    if: needs.check-bootstrap.outputs.should_run == 'true'
+    permissions:
+      contents: read
+      issues: write
+    uses: NuIIX-org/.github/.github/workflows/sync_labels.yml@main
+
+  init-milestones:
+    name: "Initialize Milestones & Repo Settings"
+    needs: [check-bootstrap, sync-labels]
+    if: needs.check-bootstrap.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create starter milestones
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const existing = await github.rest.issues.listMilestones({
+              owner, repo, state: 'all', per_page: 100,
+            });
+            const titles = new Set(existing.data.map((m) => m.title));
+            const desired = [
+              { title: 'v0.1.0 — Foundation & Architecture', description: 'Repository bootstrap, domain contracts, ADRs, and CI baseline' },
+              { title: 'v0.2.0 — Core MVP', description: 'Primary feature implementation and integration tests' },
+              { title: 'v1.0.0 — Production Release', description: 'Hardening, documentation, benchmarks, and release tag' },
+            ];
+            for (const ms of desired) {
+              if (!titles.has(ms.title)) {
+                await github.rest.issues.createMilestone({ owner, repo, ...ms });
+                console.log(`Created milestone: ${ms.title}`);
+              }
+            }
+
+      - name: Apply repository settings (when REPO_ADMIN_TOKEN is configured)
+        env:
+          ADMIN_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "### Bootstrap Notice" >> "$GITHUB_STEP_SUMMARY"
+            echo "Labels and milestones initialized. To also auto-configure squash-only merge, auto-delete branches, environments, autolinks, and main ruleset via CI, add a PAT secret named \`REPO_ADMIN_TOKEN\` (or run \`new-repo.ps1\`)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          tok = os.environ["ADMIN_TOKEN"]
+          repo = os.environ["REPO_FULL_NAME"]
+          hdrs = {
+              "Authorization": f"Bearer {tok}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "NuIIX-Bootstrap",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Content-Type": "application/json",
+          }
+
+          def api(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(f"https://api.github.com{path}", method=method, headers=hdrs, data=data)
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      txt = resp.read().decode()
+                      return resp.status, json.loads(txt) if txt else {}
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+
+          st_r, repo_info = api("GET", f"/repos/{repo}")
+          is_private = bool(repo_info.get("private", True)) if st_r == 200 and isinstance(repo_info, dict) else True
+
+          repo_patch = {
+              "allow_squash_merge": True,
+              "allow_merge_commit": False,
+              "allow_rebase_merge": False,
+              "delete_branch_on_merge": True,
+              "allow_auto_merge": True,
+              "allow_update_branch": True,
+              "has_wiki": False,
+          }
+          if not is_private:
+              repo_patch["security_and_analysis"] = {
+                  "secret_scanning": {"status": "enabled"},
+                  "secret_scanning_push_protection": {"status": "enabled"},
+                  "dependabot_security_updates": {"status": "enabled"},
+              }
+          api("PATCH", f"/repos/{repo}", repo_patch)
+          api("PUT", f"/repos/{repo}/vulnerability-alerts")
+          api("PUT", f"/repos/{repo}/automated-security-fixes")
+          if not is_private:
+              api("PUT", f"/repos/{repo}/private-vulnerability-reporting")
+          api("PUT", f"/repos/{repo}/actions/permissions/workflow", {
+              "default_workflow_permissions": "read",
+              "can_approve_pull_request_reviews": True,
+          })
+          api("PUT", f"/repos/{repo}/environments/staging", {})
+          st, _ = api("PUT", f"/repos/{repo}/environments/production", {
+              "wait_timer": 5,
+              "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
+          })
+          if st < 400:
+              st_bp, bps = api("GET", f"/repos/{repo}/environments/production/deployment-branch-policies")
+              bp_set = {(p["name"], p["type"]) for p in bps.get("branch_policies", [])} if st_bp == 200 and isinstance(bps, dict) else set()
+              for name, ptype in [("main", "branch"), ("v*.*.*", "tag")]:
+                  if (name, ptype) not in bp_set:
+                      api("POST", f"/repos/{repo}/environments/production/deployment-branch-policies", {"name": name, "type": ptype})
+          else:
+              api("PUT", f"/repos/{repo}/environments/production", {})
+          st_al, existing = api("GET", f"/repos/{repo}/autolinks")
+          seen = {x["key_prefix"] for x in existing} if st_al == 200 and isinstance(existing, list) else set()
+          for al in [
+              {"key_prefix": "ADR-", "url_template": f"https://github.com/{repo}/search?q=path%3Adocs%2Fadr+<num>&type=code", "is_alphanumeric": False},
+              {"key_prefix": "CVE-", "url_template": "https://nvd.nist.gov/vuln/detail/CVE-<num>", "is_alphanumeric": True},
+              {"key_prefix": "GHSA-", "url_template": "https://github.com/advisories/GHSA-<num>", "is_alphanumeric": True},
+              {"key_prefix": "CWE-", "url_template": "https://cwe.mitre.org/data/definitions/<num>.html", "is_alphanumeric": False},
+          ]:
+              if al["key_prefix"] not in seen:
+                  api("POST", f"/repos/{repo}/autolinks", al)
+          PY
+          echo "Repository merge, wiki, environments, and autolinks updated." >> "$GITHUB_STEP_SUMMARY"

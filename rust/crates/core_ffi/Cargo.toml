@@ -1,0 +1,18 @@
+[package]
+name = "project_core_ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Memory-safe C-ABI FFI bridge exposing project_core to Android, iOS, Windows, Linux, and macOS."
+
+[lib]
+name = "project_core_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+project_core = { path = "../core_domain" }
+
+[lints]
+workspace = true

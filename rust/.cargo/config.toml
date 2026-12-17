@@ -1,0 +1,3 @@
+[build]
+# Keep workspace Cargo target directory predictable across FFI, WASM, and CI scripts
+target-dir = "target"

@@ -1,0 +1,13 @@
+name: PR & Branch Compliance Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  compliance:
+    uses: NuIIX-org/.github/.github/workflows/pr_compliance.yml@main

@@ -1,0 +1,43 @@
+name: Release Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  verify-release:
+    name: "Verify Release Build (${{ inputs.tag_name }})"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag_name }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Verify Rust and Flutter tests
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          cargo build --manifest-path rust/Cargo.toml --release -p project_core_ffi
+          cd app
+          flutter pub get
+          flutter analyze --fatal-infos --fatal-warnings
+          RUST_CORE_LIB_PATH="../rust/target/release/libproject_core_ffi.so" flutter test --reporter expanded
