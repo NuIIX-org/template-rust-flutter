@@ -26,7 +26,9 @@ fn to_c_string_ptr(payload: &str) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn project_core_version() -> *const c_char {
     // Null-terminated static string computed at compile time.
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast::<c_char>()
+    concat!(env!("CARGO_PKG_VERSION"), "\0")
+        .as_ptr()
+        .cast::<c_char>()
 }
 
 /// Evaluates a JSON `AnalysisRequest` and returns a newly allocated C string
@@ -54,7 +56,9 @@ pub unsafe extern "C" fn project_core_analyze_json(input_json: *const c_char) ->
 
     match result {
         Ok(ptr) => ptr,
-        Err(_) => to_c_string_ptr(r#"{"status":"err","error":"internal panic captured at FFI boundary"}"#),
+        Err(_) => {
+            to_c_string_ptr(r#"{"status":"err","error":"internal panic captured at FFI boundary"}"#)
+        }
     }
 }
 
@@ -102,7 +106,8 @@ mod tests {
             assert!(!out_ptr.is_null());
             // SAFETY: `out_ptr` is valid until `project_core_string_free`.
             let out_text = unsafe { CStr::from_ptr(out_ptr) }.to_str();
-            assert!(out_text.is_ok_and(|s| s.contains(r#""status":"ok""#) && s.contains(r#""mean":4.0"#)));
+            assert!(out_text
+                .is_ok_and(|s| s.contains(r#""status":"ok""#) && s.contains(r#""mean":4.0"#)));
             // SAFETY: Releasing `out_ptr` once.
             unsafe { project_core_string_free(out_ptr) };
         }
